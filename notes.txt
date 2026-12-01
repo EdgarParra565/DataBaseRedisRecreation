@@ -1,143 +1,147 @@
 DataBaseRedisRecreation notes
 
-Current status
+Current status (Nov 2026)
 
-- go.mod exists, so the project should be run with `go run .`.
-- Basic RESP marshaling tests exist in `resp_test.go`.
-- Basic command handler tests exist in `handler_test.go`.
-- RESP null values should marshal as `$-1\r\n`.
-- RESP errors should marshal as `-ERR message\r\n`.
-- AOF replay should only call its callback after a command was parsed successfully.
+- Two binaries in one module: the database (`go run .`, listens on :6379) and the MCP server (`go run ./cmd/mcp`, stdio).
+- 18 commands: PING, SET, GET, HSET, HGET, EXISTS, DEL, INCR, INCRBY, EXPIRE, TTL, KEYS, VADD, VGET, VDIM, VSIM, VSIMQ, VDEL.
+- Three key types, each a global map + RWMutex in package main: SETs (strings), HSETs (hashes), VECTORs (vectors).
+- AOF persists SET, HSET, DEL, INCR, INCRBY, EXPIRE, VADD, VDEL (see shouldPersist in main.go) and replays through the same handlers on startup.
+- Expiry: lazy check on access via cleanupIfExpired plus a 100ms background sweeper; all three stores are covered.
+- RESP null marshals as `$-1\r\n`, errors as `-ERR message\r\n`, scores/floats go over the wire as bulk strings (no RESP2 double type).
+- AOF replay only calls its callback after a command parsed successfully.
+- Dependency: github.com/modelcontextprotocol/go-sdk v1.8.0 (official SDK), only used by cmd/mcp.
+- All tests pass: `go test ./...`.
 
 Testing notes
 
-- Run all package tests with `go test .`.
-- Run all tests with names printed using `go test -v .`.
+- Run everything with `go test ./...` (root package + cmd/mcp).
+- Run one package with `go test .` or `go test ./cmd/mcp`.
+- Print test names with `go test -v ./...`.
 - Run one test by name with `go test -v -run TestValueMarshalNull .`.
-- Do not usually run `go test ./resp_test.go`; that compiles only that one file, so it cannot see types from `resp.go`.
+- Benchmark vector search with `go test -run xxx -bench VSIM .` (top-10 over 10k x 128-dim, ~1.5ms on an M-series Mac).
+- Do not run `go test ./resp_test.go`; that compiles only that one file, so it cannot see types from `resp.go`.
 - A Go test function must start with `Test`, accept `t *testing.T`, and live in a file ending with `_test.go`.
 - A simple test usually has three steps: arrange input, act by calling the function, assert that the result matches what you expected.
+- Test files: resp_test, handler_test, aof_test, aof_expire_test, expire_keys_test, concurrent_stress_test, vector_test, cmd/mcp/client_test, cmd/mcp/tools_test.
+- cmd/mcp/tools_test runs a real MCP client against the server over the SDK's in-memory transport; use that pattern for any new tool, resource, or prompt.
 
 
-What to Add Next
+Done: earlier roadmap
 
-High value, relatively quick:
+These were the original "what to add next" items. All shipped, kept here as a record of decisions.
 
-TTL / EXPIRE — set an expiration on a key and have it automatically deleted after N seconds.
-This requires a background goroutine checking expiry which introduces real concurrency concepts.
-Impressive addition and directly relevant to how real Redis works.
-
-Medium effort, high resume value:
-KEYS pattern matching — return all keys matching a glob pattern.
-Requires iterating your store and implementing basic pattern matching.
-Shows you understand Redis's data model more deeply.
-
-Concurrent stress test — add a test that spins up multiple goroutines hitting the server simultaneously and verifies data integrity.
-This directly validates your concurrent client handling and is the kind of test a senior engineer would write.
+- TTL / EXPIRE: EXPIREs map keyed by name, background goroutine + lazy cleanup on read. Persisted to AOF.
+- KEYS glob: path.Match over the union of all stores, sorted for deterministic output.
+- Concurrent stress test: concurrent_stress_test.go hits the handlers from many goroutines and checks integrity.
 
 
-Plan: Vector type + similarity search
+Done: Vector type + similarity search (vector.go)
 
-Why: this is the core primitive behind AI retrieval / RAG. It fits AI-native database roles (e.g. ByteDance NoSQL).
-Keep the same patterns already in handler.go: a global map, an RWMutex, a handler func([]Value) Value, and an entry in Handlers.
-
-Command surface (modeled loosely on Redis 8 VSET / VADD / VSIM so it looks familiar):
-
-- VADD key dim f1 f2 ... fN            -> store a float32 vector under key. Returns :1 if new, :0 if replaced.
-- VGET key                              -> return the vector as a RESP array of bulk strings (one per float).
-- VDIM key                              -> return the dimension of the stored vector.
-- VSIM key k [METRIC COSINE|L2|DOT]     -> k nearest neighbours to the vector stored at key.
-- VSIMQ dim f1 ... fN k [METRIC ...]    -> k nearest neighbours to a raw query vector (what a RAG client actually calls).
-- VDEL key                              -> remove a vector. Also hook into DEL / EXISTS / KEYS / EXPIRE so vectors behave like any other key.
-
-Step 1 — storage
-- Add `var VECTORs = map[string][]float32{}` and `var VECTORsMu = sync.RWMutex{}` next to SETs / HSETs.
-- Parse floats with strconv.ParseFloat(s, 32). Reject if count != dim, or if dim <= 0.
-- Update the expiry goroutine, cleanupIfExpired, del, exists, expire, ttl, keys so they also look at VECTORs.
-- Consider adding a Value typ "double" to resp.go later; for now return scores as bulk strings with strconv.FormatFloat.
-
-Step 2 — distance functions (pure Go, no deps, put them in vector.go)
-- cosine(a, b)   = dot(a,b) / (norm(a) * norm(b)). Precompute and cache norm per stored vector so VSIM does not recompute it.
-- l2(a, b)       = sqrt(sum((a[i]-b[i])^2)). Can skip the sqrt when only ranking.
-- dot(a, b)      = sum(a[i]*b[i]).
-- Guard against mismatched dimensions: return "-ERR dimension mismatch".
-
-Step 3 — brute force search (ship this first)
-- Take VECTORsMu.RLock, loop over every vector, compute score, push into a slice of {key, score}.
-- Use container/heap as a bounded max-heap of size k so the search is O(n log k) instead of sorting everything.
-- Reply format: flat array [key1, score1, key2, score2, ...] like Redis WITHSCORES.
-- Brute force over 10k x 384-dim vectors is a few ms in Go, which is fine for a demo and easy to reason about.
-
-Step 4 — persistence
-- Add "VADD" and "VDEL" to shouldPersist in main.go so vectors survive a restart via the AOF.
-- AOF replay already calls the handler, so nothing else is needed once the handler exists.
-
-Step 5 — tests
-- vector_test.go: parse errors, dimension mismatch, cosine of identical vectors == 1, l2 of identical == 0, VSIM returns k results in sorted order, VSIM with k > n returns n.
-- Add a VADD/VSIM case to aof_test.go to prove replay.
-- Benchmark: BenchmarkVSIM with 10k random 128-dim vectors so there is a number to put in the readme.
-
-Step 6 — optional upgrades once brute force works (pick one, mention the rest as future work)
-- Index: HNSW is what Redis / pgvector / Milvus actually use. A minimal HNSW in Go is ~300 lines; alternatively an IVF (k-means buckets) is simpler to explain in an interview.
-- Metadata filtering: store a hash alongside the vector (reuse HSETs) and support `VSIM key k FILTER field value` so you can show hybrid search.
-- Quantization: store int8 instead of float32 to cut memory 4x; mention the recall tradeoff.
-- SIMD: Go has no intrinsics but unrolling the dot product loop by 4 or 8 gives a measurable speedup worth benchmarking.
-
-Demo for the readme
-- Small Python or Go script: embed a handful of sentences (sentence-transformers or any OpenAI-style embedding API), VADD each one, then VSIMQ a question and print the nearest sentences. That is RAG retrieval end-to-end on this server.
+Design as built, for interview recall:
+- Vector{values []float32, norm float64}; norm cached at insert so cosine costs one dot product per candidate.
+- Math done in float64 to avoid accumulated rounding over long vectors.
+- Commands: VADD key dim f1..fN (:1 new / :0 replaced), VGET, VDIM, VDEL, VSIM key k [METRIC COSINE|L2|DOT], VSIMQ dim f1..fN k [METRIC ...].
+- Explicit dim argument lets the parser validate arg counts and return "dimension mismatch" instead of misparsing where k starts.
+- parseFloats rejects NaN / Inf so the heap comparison cannot be poisoned.
+- Search is exact brute force with a bounded container/heap of size k: O(n log k) time, O(k) memory, ties broken by key for stable output.
+- L2 ranks on squared distance and only takes sqrt on the final k results.
+- Vectors with a different dimension than the query are skipped, not an error, so mixed models can share one store.
+- VSIM / VSIMQ hold VECTORsMu.RLock for the whole scan; readers run in parallel, VADD waits.
+- Hooked into cleanupIfExpired, the sweeper, DEL, EXISTS, EXPIRE, TTL, KEYS so a vector key behaves like any other key.
+- Persisted via VADD / VDEL in shouldPersist; TestAofReplayRestoresVectors proves replay.
+- Reply format is a flat [key, score, key, score, ...] array like Redis WITHSCORES.
 
 
-Plan: MCP server for the Redis clone
+Remaining: Vector upgrades (pick one, mention the rest as future work)
 
-Why: lets an AI agent (Claude, Cursor, etc.) read and write this database through tools. Small scope, very current, and it demos best when paired with the vector feature above.
+- ANN index. Brute force is ~1.5ms at 10k vectors and would be ~150ms at 1M. HNSW is what Redis / pgvector / Milvus use (~300 lines minimal Go); IVF (k-means buckets) is simpler to explain. Keep brute force as the fallback and add a benchmark table comparing recall and latency.
+- Metadata filtering: reuse HSETs for per-key metadata and support `VSIM key k FILTER field value` to show hybrid search.
+- Quantization: int8 storage to cut memory 4x; document the recall tradeoff.
+- Dot product speed: unroll the loop by 4 or 8 and benchmark; Go has no SIMD intrinsics.
+- RESP3 double type (`,1.5\r\n`) in resp.go so scores are typed instead of bulk strings.
+- Demo script for the readme: embed a few sentences (sentence-transformers or any OpenAI-style embedding API), VADD each, VSIMQ a question, print the nearest sentences.
 
-Architecture
-- Separate binary in a subdirectory: cmd/mcp/main.go (module already exists, so `go run ./cmd/mcp`).
-- The MCP server is just a client of the TCP server. It opens a net.Conn to :6379, speaks RESP, and exposes each command as an MCP tool. No changes to handler.go are needed.
-- Transport: stdio (what Cursor / Claude Desktop launch). Optionally add streamable HTTP later.
-- Library options:
-  a) github.com/modelcontextprotocol/go-sdk  — official SDK, use this by default.
-  b) github.com/mark3labs/mcp-go             — popular community SDK, slightly simpler API.
-  c) Hand-roll JSON-RPC 2.0 over stdin/stdout — only initialize, tools/list, tools/call are required. Doable in ~200 lines and shows you understand the protocol, but more to maintain.
 
-Step 1 — reusable RESP client
-- Write client.go (or an internal/respclient package) with a Client struct wrapping net.Conn + the existing Resp reader and Writer.
-- Method: `Do(args ...string) (Value, error)` that marshals an array of bulk strings, writes it, and reads one reply.
-- Reuse Marshal / NewResp from resp.go. If keeping everything in package main is awkward, move resp.go into a small package (e.g. internal/resp) first.
-- Add a mutex so concurrent tool calls do not interleave on the single connection, or use a tiny connection pool.
+Done: MCP server (cmd/mcp)
 
-Step 2 — tools to expose (map 1:1 to commands, keep names lowercase_snake)
-- redis_get(key), redis_set(key, value), redis_del(key), redis_exists(key)
-- redis_hget(hash, field), redis_hset(hash, field, value)
-- redis_incr(key), redis_incrby(key, amount)
-- redis_expire(key, seconds), redis_ttl(key), redis_keys(pattern)
-- vector_add(key, vector []float), vector_search(vector []float, k, metric) once the vector feature exists
-- redis_raw(command, args[]) as an escape hatch, but mark it clearly in the description and consider an allowlist.
-- Each tool: JSON schema for inputs (go-sdk derives it from a struct with jsonschema tags), a one-sentence description the model will read, and a text result with the RESP reply converted to plain JSON.
-
-Step 3 — resources and prompts (optional but cheap)
-- Resource `redis://keys` that lists all keys, and `redis://key/{name}` that returns a value. Lets an agent browse without calling tools.
-- Prompt "summarize_store" that pulls KEYS * and asks the model to describe what is stored.
-
-Step 4 — safety
-- Flag --readonly to register only read tools.
-- Flag --allow-keys-prefix so an agent can only touch e.g. agent:* keys.
-- Never expose FLUSHALL style commands even if added later.
-
-Step 5 — wiring it into Cursor / Claude Desktop
-- Build: `go build -o bin/redis-mcp ./cmd/mcp`.
-- Add to .cursor/mcp.json (project) or the Claude Desktop config:
+Design as built:
+- Separate binary; a RESP client of the database over TCP. handler.go was not changed. Could point at real Redis for shared commands.
+- Transport: stdio via mcp.StdioTransport. stdout is the protocol channel, so all logging goes to stderr.
+- client.go: lazy dial on first Do, one connection guarded by a mutex (RESP is a single ordered stream), 5s deadline per round trip, any I/O error drops the conn so the next call redials. Server -ERR replies become a RedisError Go error, which the SDK surfaces as a tool error.
+- tools.go: generic addTool[In] helper. Each simple tool is one line: input struct -> RESP args + the keys it touches. The helper handles read-only filtering, key-prefix enforcement, the round trip, and JSON text output.
+- Input schemas come from struct tags (json + jsonschema); the SDK validates arguments before the handler runs.
+- 13 tools: redis_get, redis_exists, redis_hget, redis_ttl, redis_keys, vector_search (read) and redis_set, redis_del, redis_hset, redis_incr, redis_incrby, redis_expire, vector_add (write). ReadOnlyHint annotation set on each.
+- redis_keys and vector_search are hand-registered because they post-process replies (prefix filtering, flat array -> [{key, score}]).
+- 2 resources: redis://keys and template redis://key/{+name} (string, falls back to VGET, else ResourceNotFound). 1 prompt: summarize_store.
+- Safety: --readonly never registers write tools (they do not appear in tools/list); --allow-keys-prefix rejects writes outside the prefix and filters reads so other tenants' keys are invisible. redis_raw was deliberately not added.
+- Flags: --addr (default localhost:6379), --readonly, --allow-keys-prefix.
+- Wiring: `go build -o bin/redis-mcp ./cmd/mcp`, then in .cursor/mcp.json or Claude Desktop config:
     { "mcpServers": { "redis-clone": { "command": "/abs/path/bin/redis-mcp", "args": ["--addr", "localhost:6379"] } } }
-- Test with the MCP Inspector: `npx @modelcontextprotocol/inspector go run ./cmd/mcp`.
+- Inspector: `npx @modelcontextprotocol/inspector go run ./cmd/mcp`.
 
-Step 6 — tests
-- Unit test the Client.Do round trip against an in-process server (start main's listener on a random port in the test).
-- Table test for tool argument validation (missing key, non-integer amount).
-- One integration test that calls tools/list and tools/call over stdio using the SDK's in-memory transport.
 
-Suggested order
-1. Vector storage + brute force VSIM + tests (biggest resume payoff, independent of MCP).
-2. RESP client + MCP server with the string/hash tools.
-3. Add vector_add / vector_search tools to the MCP server and record a short demo of an agent storing notes and retrieving them by similarity.
-4. If time remains, HNSW or IVF index behind VSIM and a benchmark table in the readme.
+Plan: MCP advancements
 
+Why: the current server only uses the client -> server half of MCP (tools/resources/prompts list + call). MCP is bidirectional and the
+server can also push notifications and initiate requests to the client. go-sdk v1.8.0 already supports everything below.
+
+Capability map (what MCP offers vs what we use):
+  used:    tools, resources, resource templates, prompts, ReadOnlyHint annotation, stdio transport, in-memory transport in tests
+  unused:  OutputSchema / StructuredContent, progress notifications, logging, list_changed notifications, resource subscriptions,
+           completions, sampling (CreateMessage), elicitation (Elicit), roots, middleware, streamable HTTP transport + sessions + auth
+
+Ordered by learning value per hour:
+
+1. Structured tool output (small)
+   - Add OutputSchema to vector_search and redis_keys by returning a typed Go value (the SDK derives the schema) and setting StructuredContent.
+   - Keep the text content too for clients that ignore structured output.
+   - Test: tools_test asserts StructuredContent round-trips as []Match.
+
+2. Streamable HTTP transport (medium)
+   - Flag --http :8080. When set, serve mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil) with net/http instead of stdio.
+   - Wrap the handler in a small middleware that checks `Authorization: Bearer <token>` from --token or an env var; reject with 401 otherwise.
+   - Multiple concurrent clients now share one Client; the mutex in client.go is what keeps them from interleaving. Consider a tiny pool (N conns, channel as semaphore) and benchmark.
+   - Use ServerSession.ID() in logs so requests can be traced per client. Enable keepalive via ServerOptions.
+   - Test: start the handler on httptest.NewServer, connect with mcp.NewStreamableClientTransport, call tools/list.
+
+3. Resource subscriptions + change feed (medium)
+   - Set ServerOptions.SubscribeHandler / UnsubscribeHandler to track subscribed URIs per session.
+   - After every successful write tool (one spot inside addTool), call server.ResourceUpdated(ctx, &ResourceUpdatedNotificationParams{URI: "redis://key/" + key}) and also for redis://keys when a key is created or deleted.
+   - This is the push half of MCP; watch for races between the write and the notify.
+   - Test: subscribe from the in-memory client, run redis_incr, assert the notification arrives.
+
+4. Progress + cancellation (small/medium)
+   - New tool vector_bulk_add(items []{key, vector}) that calls req.Session.NotifyProgress every N items using the client's progressToken from req.Params.Meta.
+   - Honor ctx cancellation between batches so a cancelled tool call stops writing.
+   - Realistic: this is how a RAG loader would push embeddings.
+
+5. Middleware (small)
+   - server.AddReceivingMiddleware for: stderr request log with method + duration, per-tool rate limit, and moving the KeyPrefix check into one place instead of each tool.
+   - Shows how production servers handle cross-cutting concerns.
+
+6. Server-side logging (small)
+   - Replace stderr prints with req.Session.Log(ctx, &LoggingMessageParams{Level, Logger: "redis-clone", Data}) so Inspector / Cursor show logs and logging/setLevel works.
+
+7. Elicitation (small, newest spec feature)
+   - When redis_del targets a key outside the allowed prefix, call req.Session.Elicit to ask the user "delete <key>?" instead of refusing outright. Requires the client to advertise elicitation; check req.Session.InitializeParams().Capabilities first and fall back to the current error.
+
+8. Sampling: server uses the client's model (medium, best demo)
+   - summarize_key(key): read the value, call req.Session.CreateMessage with "summarize this", store under key:summary. No API key in the server.
+   - Semantic memory layer: remember(text) and recall(question). Server computes an embedding (behind --embed-url pointing at any OpenAI-style /v1/embeddings endpoint, or a local model), VADDs under mem:<id> with the text in a hash, VSIMQs on recall, returns the top texts. Agent gets memory with two tools and never sees raw floats. Full RAG loop through this database.
+   - Gate both on client capabilities like item 7.
+
+9. Completions (small)
+   - Set ServerOptions.CompletionHandler. For redis://key/{+name} and prompt arguments, return keys from KEYS <partial>* filtered by the allowed prefix. Almost nobody implements this; signals the spec was actually read.
+
+10. Dynamic tool list (small)
+   - On startup probe the database (e.g. VDIM on a dummy key) and only register vector_* tools if VADD exists, so the same binary can front a real Redis.
+   - Use server.AddTool / RemoveTools at runtime to trigger notifications/tools/list_changed; test that the client sees the change.
+
+Suggested bundles
+- One bigger piece that ties it together: 2 + 8 (remote HTTP server + remember/recall memory). Turns "MCP wrapper for a KV store" into "remote semantic memory server for agents" and exercises sessions, bidirectional requests, and vector search at once.
+- Several small protocol lessons: 1, 5, 3, 7 in that order; each is an afternoon and touches a different part of the spec.
+
+Caveats
+- Sampling and elicitation only work when the client advertises them. Inspector supports both; Cursor / Claude Desktop support is uneven. Test in Inspector first and check capabilities before calling.
+- Keep stdout clean in every new code path; a stray fmt.Println corrupts the JSON-RPC stream on stdio.
+- Update readme.md Features / MCP Server / Current Limitations sections and the resume bullets whenever one of these ships.

@@ -21,7 +21,7 @@ func NewAof(path string) (*Aof, error) {
 	if err != nil {
 		return nil, err
 	}
-	aof := &Aof{
+	aof := &Aof{ 
 		file: f,
 		rd:   bufio.NewReader(f),
 	}
