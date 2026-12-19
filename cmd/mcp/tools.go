@@ -74,8 +74,8 @@ type VectorSearchInput struct {
 
 // Match is one vector_search result.
 type Match struct {
-	Key   string  `json:"key"`
-	Score float64 `json:"score"`
+	Key   string  `json:"key" jsonschema:"the key the vector is stored under"`
+	Score float64 `json:"score" jsonschema:"similarity score; higher is better for COSINE and DOT, lower is better for L2"`
 }
 
 // tools holds what every tool handler needs.
@@ -125,24 +125,24 @@ func newServer(client *Client, opts Options) *mcp.Server {
 		Name:        "redis_keys",
 		Description: "List keys matching a glob pattern, sorted.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in KeysInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in KeysInput) (*mcp.CallToolResult, []string, error) {
 		keys, err := t.keys(in.Pattern)
 		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(keys)
+		return nil, keys, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "vector_search",
 		Description: "Find the k stored vectors nearest to a query embedding. Returns keys with scores, best first.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in VectorSearchInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in VectorSearchInput) (*mcp.CallToolResult, []Match, error) {
 		matches, err := t.vectorSearch(in)
 		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(matches)
+		return nil, matches, nil
 	})
 
 	server.AddResource(&mcp.Resource{

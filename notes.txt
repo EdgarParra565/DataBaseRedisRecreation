@@ -86,16 +86,19 @@ Why: the current server only uses the client -> server half of MCP (tools/resour
 server can also push notifications and initiate requests to the client. go-sdk v1.8.0 already supports everything below.
 
 Capability map (what MCP offers vs what we use):
-  used:    tools, resources, resource templates, prompts, ReadOnlyHint annotation, stdio transport, in-memory transport in tests
-  unused:  OutputSchema / StructuredContent, progress notifications, logging, list_changed notifications, resource subscriptions,
+  used:    tools, resources, resource templates, prompts, ReadOnlyHint annotation, OutputSchema / StructuredContent (redis_keys, vector_search),
+           stdio transport, in-memory transport in tests
+  unused:  progress notifications, logging, list_changed notifications, resource subscriptions,
            completions, sampling (CreateMessage), elicitation (Elicit), roots, middleware, streamable HTTP transport + sessions + auth
 
 Ordered by learning value per hour:
 
-1. Structured tool output (small)
-   - Add OutputSchema to vector_search and redis_keys by returning a typed Go value (the SDK derives the schema) and setting StructuredContent.
-   - Keep the text content too for clients that ignore structured output.
-   - Test: tools_test asserts StructuredContent round-trips as []Match.
+1. Structured tool output — DONE (Dec 2026)
+   - vector_search returns []Match and redis_keys returns []string as the Out type of mcp.AddTool; the SDK derives outputSchema
+     from the Go type, sets StructuredContent, validates it against the schema, and still emits the JSON as text Content.
+   - Tests assert StructuredContent after the JSON round trip: arrays decode to []any, objects to map[string]any, numbers to float64.
+   - Decision: the 11 scalar tools (string / int / null replies) stay as text. Structured output pays off in proportion to how much
+     shape there is to describe; an int has none. Revisit only if a client needs typed scalars (per-tool Out + a converter from any).
 
 2. Streamable HTTP transport (medium)
    - Flag --http :8080. When set, serve mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil) with net/http instead of stdio.

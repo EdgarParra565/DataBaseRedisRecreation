@@ -120,6 +120,7 @@ VSIMQ 2 1 0.2 2
 
 Tools: `redis_get`, `redis_set`, `redis_del`, `redis_exists`, `redis_hget`, `redis_hset`, `redis_incr`, `redis_incrby`, `redis_expire`, `redis_ttl`, `redis_keys`, `vector_add`, `vector_search`.
 Resources: `redis://keys` and `redis://key/{name}`. Prompt: `summarize_store`.
+`redis_keys` and `vector_search` declare an output schema and return structured content (`[]string` and `[{key, score}]`); scalar tools return plain text.
 
 Build it with the server running on `localhost:6379`:
 

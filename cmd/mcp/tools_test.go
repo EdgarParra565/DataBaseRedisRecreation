@@ -173,6 +173,17 @@ func TestKeysFilteredByPrefix(t *testing.T) {
 	if isError || got != `["agent:1","agent:2"]` {
 		t.Fatalf("expected only agent keys, got %s (isError=%v)", got, isError)
 	}
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "redis_keys",
+		Arguments: map[string]any{"pattern": "*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStructured := []any{"agent:1", "agent:2"}
+	if !reflect.DeepEqual(res.StructuredContent, wantStructured){
+		t.Fatalf("expected %v, got %v", wantStructured, res.StructuredContent)
+	}
 }
 
 func TestVectorAdd(t *testing.T) {
@@ -198,6 +209,20 @@ func TestVectorSearch(t *testing.T) {
 	want := `[{"key":"doc:1","score":0.9},{"key":"doc:2","score":0.5}]`
 	if isError || got != want {
 		t.Fatalf("expected %s, got %s (isError=%v)", want, got, isError)
+	}
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "vector_search",
+		Arguments: map[string]any{"vector": []float64{1, 0}, "k": 2, "metric": "L2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStructured := []any{
+		map[string]any{"key": "doc:1", "score": 0.9},
+		map[string]any{"key": "doc:2", "score": 0.5},
+	}
+	if !reflect.DeepEqual(res.StructuredContent, wantStructured) {
+		t.Fatalf("expected %v, got %v", wantStructured, res.StructuredContent)
 	}
 	if !reflect.DeepEqual(fs.lastCommand(), []string{"VSIMQ", "2", "1", "0", "2", "METRIC", "L2"}) {
 		t.Fatalf("expected VSIMQ 2 1 0 2 METRIC L2, got %v", fs.lastCommand())

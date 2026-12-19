@@ -5,3 +5,5 @@ dump.rdb
 database.aof
 
 bin/
+
+/mcp
