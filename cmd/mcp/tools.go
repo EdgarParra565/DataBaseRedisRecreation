@@ -86,8 +86,10 @@ type tools struct {
 
 // newServer builds the MCP server with tools, resources, and prompts for the Redis clone.
 func newServer(client *Client, opts Options) *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: "redis-clone", Version: "v0.1.0"}, nil)
 	t := &tools{client: client, opts: opts}
+	server := mcp.NewServer(&mcp.Implementation{Name: "redis-clone", Version: "v0.1.0"}, &mcp.ServerOptions{
+		CompletionHandler: t.complete,
+	})
 
 	addTool(server, t, "redis_get", "Get the string value stored at key, or null if missing.", true,
 		func(in KeyInput) ([]string, []string) { return []string{"GET", in.Key}, []string{in.Key} })
@@ -181,8 +183,16 @@ func newServer(client *Client, opts Options) *mcp.Server {
 	server.AddPrompt(&mcp.Prompt{
 		Name:        "summarize_store",
 		Description: "Describe what is stored in the database based on its keys.",
+		Arguments: []*mcp.PromptArgument{{
+			Name:        "pattern",
+			Description: "glob pattern to limit which keys are summarized; defaults to *",
+		}},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		keys, err := t.keys("*")
+		pattern := req.Params.Arguments["pattern"]
+		if pattern == "" {
+			pattern = "*"
+		}
+		keys, err := t.keys(pattern)
 		if err != nil {
 			return nil, err
 		}
@@ -245,6 +255,53 @@ func (t *tools) keys(pattern string) ([]string, error) {
 		}
 	}
 	return keys, nil
+}
+
+// maxCompletions is the cap the MCP spec puts on a single completion/complete response.
+const maxCompletions = 100
+
+// complete answers completion/complete for the redis://key/{+name} template and prompt
+// arguments by suggesting keys that start with what the user has typed so far.
+func (t *tools) complete(ctx context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+	ref, arg := req.Params.Ref, req.Params.Argument
+
+	completable := false
+	switch ref.Type {
+	case "ref/resource":
+		completable = ref.URI == "redis://key/{+name}" && arg.Name == "name"
+	case "ref/prompt":
+		completable = ref.Name == "summarize_store" && arg.Name == "pattern"
+	}
+
+	result := &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{}}}
+	if !completable {
+		return result, nil
+	}
+
+	// keys already drops anything outside the allowed prefix, so other tenants' keys never leak
+	keys, err := t.keys(escapeGlob(arg.Value) + "*")
+	if err != nil {
+		return nil, err
+	}
+	result.Completion.Total = len(keys)
+	if len(keys) > maxCompletions {
+		keys = keys[:maxCompletions]
+		result.Completion.HasMore = true
+	}
+	result.Completion.Values = keys
+	return result, nil
+}
+
+// escapeGlob quotes the characters KEYS treats specially so a partial key matches literally.
+func escapeGlob(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(`*?[\`, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // vectorSearch runs VSIMQ and turns the flat [key, score, ...] reply into matches.

@@ -72,7 +72,8 @@ Design as built:
 - Input schemas come from struct tags (json + jsonschema); the SDK validates arguments before the handler runs.
 - 13 tools: redis_get, redis_exists, redis_hget, redis_ttl, redis_keys, vector_search (read) and redis_set, redis_del, redis_hset, redis_incr, redis_incrby, redis_expire, vector_add (write). ReadOnlyHint annotation set on each.
 - redis_keys and vector_search are hand-registered because they post-process replies (prefix filtering, flat array -> [{key, score}]).
-- 2 resources: redis://keys and template redis://key/{+name} (string, falls back to VGET, else ResourceNotFound). 1 prompt: summarize_store.
+- 2 resources: redis://keys and template redis://key/{+name} (string, falls back to VGET, else ResourceNotFound). 1 prompt: summarize_store (optional `pattern` argument, defaults to *).
+- Completions: ServerOptions.CompletionHandler suggests keys for the {+name} template variable and the summarize_store pattern argument (see item 9 below).
 - Safety: --readonly never registers write tools (they do not appear in tools/list); --allow-keys-prefix rejects writes outside the prefix and filters reads so other tenants' keys are invisible. redis_raw was deliberately not added.
 - Flags: --addr (default localhost:6379), --readonly, --allow-keys-prefix.
 - Wiring: `go build -o bin/redis-mcp ./cmd/mcp`, then in .cursor/mcp.json or Claude Desktop config:
@@ -86,10 +87,10 @@ Why: the current server only uses the client -> server half of MCP (tools/resour
 server can also push notifications and initiate requests to the client. go-sdk v1.8.0 already supports everything below.
 
 Capability map (what MCP offers vs what we use):
-  used:    tools, resources, resource templates, prompts, ReadOnlyHint annotation, OutputSchema / StructuredContent (redis_keys, vector_search),
-           stdio transport, in-memory transport in tests
+  used:    tools, resources, resource templates, prompts, prompt arguments, ReadOnlyHint annotation, OutputSchema / StructuredContent (redis_keys, vector_search),
+           completions, stdio transport, in-memory transport in tests
   unused:  progress notifications, logging, list_changed notifications, resource subscriptions,
-           completions, sampling (CreateMessage), elicitation (Elicit), roots, middleware, streamable HTTP transport + sessions + auth
+           sampling (CreateMessage), elicitation (Elicit), roots, middleware, streamable HTTP transport + sessions + auth
 
 Ordered by learning value per hour:
 
@@ -133,8 +134,17 @@ Ordered by learning value per hour:
    - Semantic memory layer: remember(text) and recall(question). Server computes an embedding (behind --embed-url pointing at any OpenAI-style /v1/embeddings endpoint, or a local model), VADDs under mem:<id> with the text in a hash, VSIMQs on recall, returns the top texts. Agent gets memory with two tools and never sees raw floats. Full RAG loop through this database.
    - Gate both on client capabilities like item 7.
 
-9. Completions (small)
-   - Set ServerOptions.CompletionHandler. For redis://key/{+name} and prompt arguments, return keys from KEYS <partial>* filtered by the allowed prefix. Almost nobody implements this; signals the spec was actually read.
+9. Completions — DONE (Dec 2026)
+   - ServerOptions.CompletionHandler = tools.complete. Setting it is enough for the SDK to advertise the `completions` capability in initialize.
+   - Handles two refs: ref/resource with URI "redis://key/{+name}" + argument "name", and ref/prompt "summarize_store" + argument "pattern".
+     Anything else returns an empty values list without touching the database (the spec says empty, not an error, for unknown refs).
+   - summarize_store gained an optional `pattern` prompt argument (default *) so there was a prompt argument worth completing.
+   - Suggestions come from KEYS <escaped-partial>* through tools.keys, so the --allow-keys-prefix filter applies and other tenants' keys never show up.
+   - escapeGlob backslash-quotes `* ? [ \` in the typed text; path.Match on the server honors the escapes, so a partial key matches literally.
+   - Capped at 100 values per the spec, with Total = full count and HasMore = true when truncated.
+   - Tests: TestCompletionCapabilityAdvertised, TestCompleteResourceName, TestCompletePromptArgument, TestCompleteEscapesGlobCharacters,
+     TestCompleteFilteredByPrefix, TestCompleteUnknownRefIsEmpty, TestCompleteCapsAtOneHundred, TestSummarizeStorePromptPattern.
+   - Caveat: Inspector shows completions in the resource template and prompt forms; most chat clients do not call completion/complete at all.
 
 10. Dynamic tool list (small)
    - On startup probe the database (e.g. VDIM on a dummy key) and only register vector_* tools if VADD exists, so the same binary can front a real Redis.
@@ -142,7 +152,7 @@ Ordered by learning value per hour:
 
 Suggested bundles
 - One bigger piece that ties it together: 2 + 8 (remote HTTP server + remember/recall memory). Turns "MCP wrapper for a KV store" into "remote semantic memory server for agents" and exercises sessions, bidirectional requests, and vector search at once.
-- Several small protocol lessons: 1, 5, 3, 7 in that order; each is an afternoon and touches a different part of the spec.
+- Several small protocol lessons: 1 and 9 are done; next 5, 3, 7 in that order; each is an afternoon and touches a different part of the spec.
 
 Caveats
 - Sampling and elicitation only work when the client advertises them. Inspector supports both; Cursor / Claude Desktop support is uneven. Test in Inspector first and check capabilities before calling.

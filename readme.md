@@ -14,7 +14,7 @@ A small Redis-like database server written in Go. The project recreates a subset
 - Basic `PING` command support
 - Vector storage with `VADD` and k-nearest-neighbour search with `VSIM` / `VSIMQ` (cosine, L2, dot)
 - Append-only file persistence for successful mutating commands like `SET`, `HSET`, and `VADD`
-- MCP server in `cmd/mcp` so AI agents can read and write the database through tools
+- MCP server in `cmd/mcp` so AI agents can read and write the database through tools, resources, and prompts, with key-name completions
 - Unit tests for handlers, RESP marshaling, AOF replay, vectors, and the MCP server
 
 ## Supported Commands
@@ -119,8 +119,10 @@ VSIMQ 2 1 0.2 2
 `cmd/mcp` is a separate binary that speaks MCP over stdio and forwards tool calls to the database over RESP, so agents like Claude or Cursor can use it.
 
 Tools: `redis_get`, `redis_set`, `redis_del`, `redis_exists`, `redis_hget`, `redis_hset`, `redis_incr`, `redis_incrby`, `redis_expire`, `redis_ttl`, `redis_keys`, `vector_add`, `vector_search`.
-Resources: `redis://keys` and `redis://key/{name}`. Prompt: `summarize_store`.
+Resources: `redis://keys` and `redis://key/{name}`. Prompt: `summarize_store`, with an optional `pattern` argument (defaults to `*`).
 `redis_keys` and `vector_search` declare an output schema and return structured content (`[]string` and `[{key, score}]`); scalar tools return plain text.
+
+The server advertises the `completions` capability. When a client asks to complete the `name` in `redis://key/{name}` or the `pattern` argument of `summarize_store`, it runs `KEYS <typed-text>*` (glob characters escaped) and returns matching keys, filtered by `--allow-keys-prefix` and capped at 100 values.
 
 Build it with the server running on `localhost:6379`:
 

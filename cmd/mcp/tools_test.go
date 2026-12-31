@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -271,5 +272,148 @@ func TestSummarizeStorePrompt(t *testing.T) {
 	text := res.Messages[0].Content.(*mcp.TextContent).Text
 	if !strings.Contains(text, "name\nuser:1") {
 		t.Fatalf("expected keys in prompt, got %q", text)
+	}
+}
+
+func TestSummarizeStorePromptPattern(t *testing.T) {
+	session, fs := connect(t, Options{}, func(args []string) string { return "*1\r\n$6\r\nuser:1\r\n" })
+
+	_, err := session.GetPrompt(context.Background(), &mcp.GetPromptParams{
+		Name:      "summarize_store",
+		Arguments: map[string]string{"pattern": "user:*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(fs.lastCommand(), []string{"KEYS", "user:*"}) {
+		t.Fatalf("expected KEYS user:*, got %v", fs.lastCommand())
+	}
+}
+
+func TestCompletionCapabilityAdvertised(t *testing.T) {
+	session, _ := connect(t, Options{}, func(args []string) string { return "+OK\r\n" })
+
+	if session.InitializeResult().Capabilities.Completions == nil {
+		t.Fatal("expected server to advertise the completions capability")
+	}
+}
+
+func TestCompleteResourceName(t *testing.T) {
+	session, fs := connect(t, Options{}, func(args []string) string {
+		return "*2\r\n$6\r\nuser:1\r\n$6\r\nuser:2\r\n"
+	})
+
+	res, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: "redis://key/{+name}"},
+		Argument: mcp.CompleteParamsArgument{Name: "name", Value: "us"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(res.Completion.Values, []string{"user:1", "user:2"}) {
+		t.Fatalf("expected user:1 and user:2, got %v", res.Completion.Values)
+	}
+	if res.Completion.Total != 2 || res.Completion.HasMore {
+		t.Fatalf("expected total 2 without hasMore, got total=%d hasMore=%v", res.Completion.Total, res.Completion.HasMore)
+	}
+	if !reflect.DeepEqual(fs.lastCommand(), []string{"KEYS", "us*"}) {
+		t.Fatalf("expected KEYS us*, got %v", fs.lastCommand())
+	}
+}
+
+func TestCompletePromptArgument(t *testing.T) {
+	session, fs := connect(t, Options{}, func(args []string) string { return "*1\r\n$5\r\ndoc:1\r\n" })
+
+	res, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "summarize_store"},
+		Argument: mcp.CompleteParamsArgument{Name: "pattern", Value: "doc"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(res.Completion.Values, []string{"doc:1"}) {
+		t.Fatalf("expected doc:1, got %v", res.Completion.Values)
+	}
+	if !reflect.DeepEqual(fs.lastCommand(), []string{"KEYS", "doc*"}) {
+		t.Fatalf("expected KEYS doc*, got %v", fs.lastCommand())
+	}
+}
+
+func TestCompleteEscapesGlobCharacters(t *testing.T) {
+	session, fs := connect(t, Options{}, func(args []string) string { return "*0\r\n" })
+
+	_, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: "redis://key/{+name}"},
+		Argument: mcp.CompleteParamsArgument{Name: "name", Value: "a[b]*?"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(fs.lastCommand(), []string{"KEYS", `a\[b]\*\?*`}) {
+		t.Fatalf("expected escaped pattern, got %v", fs.lastCommand())
+	}
+}
+
+func TestCompleteFilteredByPrefix(t *testing.T) {
+	session, _ := connect(t, Options{KeyPrefix: "agent:"}, func(args []string) string {
+		return "*2\r\n$7\r\nagent:1\r\n$6\r\nuser:1\r\n"
+	})
+
+	res, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: "redis://key/{+name}"},
+		Argument: mcp.CompleteParamsArgument{Name: "name", Value: ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(res.Completion.Values, []string{"agent:1"}) {
+		t.Fatalf("expected only agent keys, got %v", res.Completion.Values)
+	}
+}
+
+func TestCompleteUnknownRefIsEmpty(t *testing.T) {
+	session, fs := connect(t, Options{}, func(args []string) string { return "*1\r\n$4\r\nname\r\n" })
+
+	res, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/prompt", Name: "does_not_exist"},
+		Argument: mcp.CompleteParamsArgument{Name: "pattern", Value: "n"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(res.Completion.Values) != 0 {
+		t.Fatalf("expected no completions for an unknown ref, got %v", res.Completion.Values)
+	}
+	if fs.lastCommand() != nil {
+		t.Fatalf("expected unknown ref to never reach the server, got %v", fs.lastCommand())
+	}
+}
+
+func TestCompleteCapsAtOneHundred(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("*150\r\n")
+	for i := 0; i < 150; i++ {
+		key := "k" + strings.Repeat("0", 3-len(strconv.Itoa(i))) + strconv.Itoa(i)
+		sb.WriteString("$" + strconv.Itoa(len(key)) + "\r\n" + key + "\r\n")
+	}
+	session, _ := connect(t, Options{}, func(args []string) string { return sb.String() })
+
+	res, err := session.Complete(context.Background(), &mcp.CompleteParams{
+		Ref:      &mcp.CompleteReference{Type: "ref/resource", URI: "redis://key/{+name}"},
+		Argument: mcp.CompleteParamsArgument{Name: "name", Value: "k"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(res.Completion.Values) != 100 || res.Completion.Total != 150 || !res.Completion.HasMore {
+		t.Fatalf("expected 100 values of 150 with hasMore, got %d values total=%d hasMore=%v",
+			len(res.Completion.Values), res.Completion.Total, res.Completion.HasMore)
 	}
 }
